@@ -1,0 +1,101 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Smart Shop</title>
+<style>
+:root{--navy:#0b2545;--cyan:#13c4d6;--bg:#f3f7fa}
+*{box-sizing:border-box}body{margin:0;font:15px/1.5 "Segoe UI",system-ui,sans-serif;background:var(--bg);color:var(--navy)}
+nav{background:var(--navy);padding:10px;display:flex;gap:8px;flex-wrap:wrap}
+main{max-width:960px;margin:auto;padding:16px;overflow-x:auto}
+input,select,button{font:inherit;padding:8px 10px;border:1px solid #b9c8d6;border-radius:6px}
+button{background:var(--cyan);border:0;font-weight:600;cursor:pointer;color:var(--navy)}
+form{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0}
+table{width:100%;border-collapse:collapse;background:#fff}td,th{padding:8px;border-bottom:1px solid #dde6ee;text-align:left}
+td input{width:80px}.total{font-size:2rem;font-weight:700;text-align:right}
+#msg{position:fixed;bottom:12px;left:12px;background:var(--navy);color:#fff;padding:10px 14px;border-radius:6px}#msg:empty{display:none}
+#receipt{display:none}
+@media print{body>*{display:none!important}body>#receipt{display:block!important;width:72mm;font:11px monospace;color:#000}@page{margin:2mm}}
+</style>
+<nav id="nav" hidden></nav><main id="main"></main><div id="msg" role="status"></div><div id="receipt"></div>
+<script>
+const $=s=>document.querySelector(s), rs=c=>"Rs. "+(c/100).toFixed(2);
+const esc=s=>String(s).replace(/[&<>"']/g,c=>"&#"+c.charCodeAt(0)+";");
+const today=()=>new Date().toLocaleDateString("en-CA");
+let user, cart=[];
+const say=t=>{$("#msg").textContent=t;clearTimeout(say.t);say.t=setTimeout(()=>$("#msg").textContent="",4000)};
+async function api(url,body){
+  const r=await fetch("/api/"+url,body&&{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
+  const d=await r.json(); if(!r.ok){say(d.error);throw Error(d.error)} return d;
+}
+const table=(heads,rows)=>`<table><tr>${heads.map(h=>`<th>${h}</th>`).join("")}</tr>${rows.map(r=>`<tr>${r.map(c=>`<td>${c}</td>`).join("")}</tr>`).join("")}</table>`;
+const field=(n,type="text",value="")=>`<input name="${n}" type="${type}" value="${value}" placeholder="${n.replace("_"," ")}" aria-label="${n.replace("_"," ")}" ${type=="number"?'step="0.01" min="0"':""} ${["description","supplier"].includes(n)?"":"required"}>`;
+function form(el,url,html,label,after){
+  el.insertAdjacentHTML("beforeend",`<form>${html}<button>${label}</button></form>`);
+  const f=el.lastElementChild;
+  f.onsubmit=async e=>{e.preventDefault();const d=await api(url,Object.fromEntries(new FormData(f)));say(d.message||"Signed in");f.reset();after&&after(d)};
+}
+function login(){
+  $("#nav").hidden=true;$("#main").innerHTML="<h1>Smart Shop</h1>";
+  form($("#main"),"login",field("username")+field("password","password"),"Sign in",d=>{user=d;start()});
+}
+function start(){
+  const tabs={"Point of sale":pos};
+  if(user.role=="owner")Object.assign(tabs,{Products:productsPage,Expenses:expensesPage,"Daily report":reportPage,Users:usersPage});
+  tabs["Sign out"]=async()=>{await api("logout",{});cart=[];login()};
+  $("#nav").hidden=false;$("#nav").replaceChildren(...Object.entries(tabs).map(([n,f])=>Object.assign(document.createElement("button"),{textContent:n,onclick:f})));
+  pos();
+}
+function pos(){
+  $("#main").innerHTML=`<form id="scan"><input id="code" list="list" placeholder="Scan barcode or type a name" autocomplete="off" size="34"><datalist id="list"></datalist><button>Add item</button></form><div id="cart"></div>
+  <div class="total" id="total"></div><form id="pay"><input id="bill" type="number" min="0" step="0.01" placeholder="Bill discount (Rs.)"><select id="method"><option>cash</option><option>card</option><option>other</option></select><input id="paid" type="number" min="0" step="0.01" placeholder="Cash received"><button>Complete sale (F9)</button></form><p id="change"></p>`;
+  api("products").then(ps=>$("#list").innerHTML=ps.map(p=>`<option value="${esc(p.barcode)}">${esc(p.name)}</option>`).join(""));
+  $("#scan").onsubmit=async e=>{e.preventDefault();const q=$("#code").value.trim();if(!q)return;
+    const ps=await api("products?q="+encodeURIComponent(q)), p=ps.find(x=>x.barcode==q)||(ps.length==1&&ps[0]);
+    if(!p)return say(ps.length?"Several matches. Pick one from the list.":"Product not found.");
+    const l=cart.find(x=>x.id==p.id); l?l.qty++:cart.push({...p,qty:1,discount:0});$("#code").value="";draw()};
+  $("#bill").oninput=$("#paid").oninput=sum;
+  $("#pay").onsubmit=async e=>{e.preventDefault();
+    const d=await api("sales",{items:cart,bill_discount:$("#bill").value,method:$("#method").value,paid:$("#paid").value});
+    cart=[];receipt(d);pos();say(`${d.invoice} saved. Change ${rs(d.change)}`);print()};
+  draw();$("#code").focus();
+}
+function draw(){
+  $("#cart").innerHTML=table(["Product","Barcode","Unit price","Quantity","Discount (Rs.)","Total",""],cart.map((l,i)=>[esc(l.name),esc(l.barcode),rs(l.price),
+    `<input type="number" min="1" value="${l.qty}" onchange="edit(${i},'qty',this.value)">`,`<input type="number" min="0" step="0.01" value="${l.discount}" onchange="edit(${i},'discount',this.value)">`,
+    rs(l.price*l.qty-l.discount*100),`<button onclick="cart.splice(${i},1);draw()">Remove</button>`]));
+  sum();
+}
+function edit(i,k,v){cart[i][k]=k=="qty"?Math.max(1,parseInt(v)||1):Math.max(0,+v||0);draw()}
+function sum(){
+  const sub=cart.reduce((a,l)=>a+l.price*l.qty,0), total=cart.reduce((a,l)=>a+l.price*l.qty-Math.round(l.discount*100),0)-Math.round($("#bill").value*100);
+  $("#total").innerHTML=`<small>Subtotal ${rs(sub)}, discount ${rs(sub-total)}</small><br>${rs(total)}`;
+  $("#change").textContent=$("#paid").value?"Balance: "+rs(Math.round($("#paid").value*100)-total):"";
+}
+function receipt(d){
+  $("#receipt").innerHTML=`<center><b>${esc(d.shop.shop_name)}</b><br>${esc(d.shop.address)}<br>${esc(d.shop.phone)}</center>
+  <p>${d.invoice}<br>${d.at}<br>Cashier: ${esc(d.cashier)}</p>${d.items.map(i=>`<div>${esc(i.name)}<br>${i.qty} x ${rs(i.unit_price)} - ${rs(i.discount)} = ${rs(i.revenue)}</div>`).join("")}
+  <hr>Subtotal ${rs(d.subtotal)}<br>Discount ${rs(d.discount)}<br><b>Total ${rs(d.total)}</b><br>Paid (${d.method}) ${rs(d.paid)}<br>Change ${rs(d.change)}`;
+}
+async function productsPage(){
+  const m=$("#main"), ps=await api("products");m.innerHTML="<h2>Add a product</h2>";
+  form(m,"products",field("name")+field("barcode")+field("price","number")+field("min_stock","number"),"Add product",productsPage);
+  m.insertAdjacentHTML("beforeend","<h2>Receive stock</h2>");
+  form(m,"purchases",field("barcode")+field("qty","number")+field("cost","number")+field("supplier"),"Receive stock",productsPage);
+  m.insertAdjacentHTML("beforeend",table(["Product","Barcode","Price","Avg. cost","Stock","Status"],ps.map(p=>[esc(p.name),esc(p.barcode),rs(p.price),rs(p.avg_cost),p.stock,
+    !p.stock?"Out of stock":p.stock<=p.min_stock?`Low: restock ${p.min_stock*2-p.stock}`:"OK"])));
+}
+function expensesPage(){
+  const m=$("#main");m.innerHTML="<h2>Record an expense</h2>";
+  form(m,"expenses",field("category")+field("description")+field("amount","number")+field("date","date",today())+'<select name="method"><option>cash</option><option>card</option><option>other</option></select>',"Save expense");
+}
+function usersPage(){
+  $("#main").innerHTML="<h2>Add a cashier</h2>";form($("#main"),"users",field("username")+field("password","password"),"Add cashier");
+}
+async function reportPage(){
+  $("#main").innerHTML=`<h2>Daily report</h2><input type="date" id="day" value="${today()}"><div id="out"></div>`;
+  const load=async()=>{const r=await api("report?date="+$("#day").value);
+    $("#out").innerHTML=table(["Sales","Bills","Items","Discounts","Cost of goods","Gross profit","Expenses","Net profit"],[[rs(r.revenue),r.bills,r.qty,rs(r.discounts),rs(r.cost),rs(r.profit),rs(r.expenses),rs(r.net)]])
+    +"<h3>By payment</h3>"+table(["Method","Sales"],r.payments.map(p=>[p.method,rs(p.total)]))
+    +"<h3>By product</h3>"+table(["Product","Quantity","Revenue","Cost","Profit"],r.items.map(i=>[esc(i.name),i.qty,rs(i.revenue),rs(i.cost),rs(i.profit)]))};
+  $("#day").onchange=load;load();
+}
+addEventListener("keydown",e=>{if(e.key=="F9"&&$("#pay")){e.preventDefault();$("#pay").requestSubmit()}});
+login();
+</script></html>
